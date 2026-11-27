@@ -1,0 +1,1 @@
+node -e "require('js-yaml').load(require('fs').readFileSync('.github/workflows/deploy.yaml','utf8')); console.log('YAML syntax OK')"

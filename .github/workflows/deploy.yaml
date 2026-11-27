@@ -1,0 +1,164 @@
+
+name: CorpX Knowledge Base Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.gitignore'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE'
+      - 'LICENSE.txt'
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: 'Force deployment after successful tests and build'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: corpx-knowledge-base-deployment
+  cancel-in-progress: true
+
+jobs:
+
+  test:
+    name: Test and Lint
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    env:
+      URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT || '10' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Cache node_modules
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('.node-version') }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Run all linters
+        run: npm run lint:all
+
+      - name: Run project scripts
+        run: |
+          node script/url-checker.js -t "$URL_CHECKER_TIMEOUT"
+
+
+  build:
+    name: Build Documentation
+    needs: test
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pages: read
+
+    outputs:
+      page_url: ${{ steps.pages.outputs.base_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Cache node_modules
+        id: npm-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('.node-version') }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+        run: npm ci
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v4
+
+      - name: Build production site
+        env:
+          PATH_PREFIX: /${{ github.event.repository.name }}/
+        run: npm run prod
+
+      - name: Upload built site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+
+  deploy:
+    name: Deploy Documentation
+    needs: [test, build]
+    runs-on: ubuntu-latest
+
+    if: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force_deploy)) }}
+
+    permissions:
+      pages: write
+      id-token: write
+      issues: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || needs.build.outputs.page_url }}
+
+    steps:
+      - name: Download built site
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Create deployment status issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_OUTCOME: ${{ steps.deployment.outcome }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url || needs.build.outputs.page_url }}
+        run: |
+          DATE=$(date -u +'%Y-%m-%d')
+
+          if [ "$DEPLOYMENT_OUTCOME" = "success" ]; then
+            STATUS="succeeded"
+          else
+            STATUS="failed"
+          fi
+
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$DATE - Deployment: $STATUS" \
+            --body "URL: $PAGE_URL"
+
